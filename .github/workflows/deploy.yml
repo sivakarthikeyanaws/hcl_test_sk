@@ -1,0 +1,120 @@
+# Deploy the app to EKS and/or AKS with Helm.
+# - Manual: Actions -> deploy -> Run workflow (cloud + image tag)
+# - Automatic after CI on main: set repo variable AUTO_DEPLOY_CLOUDS to '["aws"]', '["azure"]' or '["aws","azure"]'
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        type: choice
+        options: [aws, azure, both]
+        required: true
+      image_tag:
+        description: Image tag (git SHA). Empty = latest commit on this branch
+        type: string
+        required: false
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  APP_NAME: sample-app
+  APP_NAMESPACE: sample-app
+  DOCKER_REPO: docker-local
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER: hcl-sk-eks
+  AKS_RESOURCE_GROUP: rg-hcl-sk-aks
+  AKS_CLUSTER: hcl-sk-aks
+
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && vars.AUTO_DEPLOY_CLOUDS != '')
+    outputs:
+      clouds: ${{ steps.t.outputs.clouds }}
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            echo 'clouds=${{ vars.AUTO_DEPLOY_CLOUDS }}' >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+          else
+            case "${{ inputs.cloud }}" in
+              both) echo 'clouds=["aws","azure"]' >> "$GITHUB_OUTPUT" ;;
+              *)    echo 'clouds=["${{ inputs.cloud }}"]' >> "$GITHUB_OUTPUT" ;;
+            esac
+            echo "tag=${{ inputs.image_tag || github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: targets
+    runs-on: ubuntu-latest
+    environment: production
+    strategy:
+      fail-fast: false
+      matrix:
+        cloud: ${{ fromJSON(needs.targets.outputs.clouds) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.targets.outputs.tag }}
+      - uses: azure/setup-helm@v4
+
+      - name: AWS login + kubeconfig
+        if: matrix.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - if: matrix.cloud == 'aws'
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+          echo "K8S=eks" >> "$GITHUB_ENV"
+
+      - name: Azure login + kubeconfig
+        if: matrix.cloud == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - if: matrix.cloud == 'azure'
+        run: |
+          az aks get-credentials -g "$AKS_RESOURCE_GROUP" -n "$AKS_CLUSTER" --overwrite-existing
+          echo "K8S=aks" >> "$GITHUB_ENV"
+
+      - name: Helm deploy (auto-rollback on failure)
+        env:
+          ART_HOST: ${{ secrets.ARTIFACTORY_HOST }}
+          TAG: ${{ needs.targets.outputs.tag }}
+        run: |
+          # Helm 4 renamed --atomic to --rollback-on-failure
+          if helm upgrade --help | grep -q -- '--rollback-on-failure'; then ROLLBACK=--rollback-on-failure; else ROLLBACK=--atomic; fi
+          helm upgrade --install "$APP_NAME" ./helm/sample-app \
+            --namespace "$APP_NAMESPACE" --create-namespace \
+            -f helm/sample-app/values-${K8S}.yaml \
+            --set image.repository="${ART_HOST}/${DOCKER_REPO}/${APP_NAME}" \
+            --set image.tag="${TAG}" \
+            $ROLLBACK --wait --timeout 10m
+
+      - name: Verify rollout
+        run: kubectl -n "$APP_NAMESPACE" rollout status deployment/"$APP_NAME" --timeout=180s
+
+      - name: Smoke test through ingress
+        run: |
+          for i in $(seq 1 30); do
+            LB=$(kubectl -n traefik get svc traefik -o jsonpath='{.status.loadBalancer.ingress[0].hostname}{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$LB" ] && curl -fsS --max-time 5 "http://$LB/" && break
+            sleep 10
+          done
+          echo "### ${{ matrix.cloud }}: http://$LB/" >> "$GITHUB_STEP_SUMMARY"
+          curl -fsS "http://$LB/actuator/health/readiness"

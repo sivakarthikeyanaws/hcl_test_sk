@@ -1,0 +1,78 @@
+# Default values (shared by EKS and AKS). Per-cloud overrides: values-eks.yaml, values-aks.yaml
+
+cloud: local
+
+replicaCount: 2
+
+image:
+  repository: example.jfrog.io/docker-local/sample-app   # overridden by CI
+  tag: ""                                                # overridden by CI (git SHA)
+  pullPolicy: IfNotPresent
+
+# Created by the platform workflow from Artifactory credentials
+imagePullSecrets:
+  - name: artifactory-cred
+
+containerPort: 8080
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  host: ""            # empty = match any host (use the LB address directly)
+  annotations: {}
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Requires kube-prometheus-stack CRDs (installed by platform workflow)
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+
+# Spread pods across zones (enabled in values-eks.yaml / values-aks.yaml)
+topologySpread: false
+
+# Backups: Velero schedules in platform/velero-*.yaml back up the whole release namespace.
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

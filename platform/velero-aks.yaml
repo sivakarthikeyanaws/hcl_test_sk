@@ -1,0 +1,71 @@
+# Backup on AKS: Velero -> Blob storage (+ managed disk snapshots), Entra workload identity.
+# ${VARS} are filled by the platform workflow (envsubst).
+initContainers:
+  - name: velero-plugin-for-microsoft-azure
+    image: velero/velero-plugin-for-microsoft-azure:${VELERO_AZURE_PLUGIN_VERSION}
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+podLabels:
+  azure.workload.identity/use: "true"
+
+configuration:
+  backupStorageLocation:
+    - name: default
+      provider: azure
+      bucket: velero
+      config:
+        resourceGroup: ${AZ_RESOURCE_GROUP}
+        storageAccount: ${VELERO_STORAGE_ACCOUNT}
+        subscriptionId: ${AZURE_SUBSCRIPTION_ID}
+        useAAD: "true"
+  volumeSnapshotLocation:
+    - name: default
+      provider: azure
+      config:
+        resourceGroup: ${AZ_NODE_RESOURCE_GROUP}
+        subscriptionId: ${AZURE_SUBSCRIPTION_ID}
+
+# Not a secret: only IDs. Workload identity supplies the token.
+credentials:
+  useSecret: true
+  secretContents:
+    cloud: |
+      AZURE_SUBSCRIPTION_ID=${AZURE_SUBSCRIPTION_ID}
+      AZURE_RESOURCE_GROUP=${AZ_NODE_RESOURCE_GROUP}
+      AZURE_CLOUD_NAME=AzurePublicCloud
+      AZURE_CLIENT_ID=${VELERO_CLIENT_ID}
+
+serviceAccount:
+  server:
+    create: true
+    name: velero-server
+    annotations:
+      azure.workload.identity/client-id: ${VELERO_CLIENT_ID}
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: kube-prometheus-stack
+
+schedules:
+  daily-apps:
+    disabled: false
+    schedule: "0 20 * * *"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 720h
+      includedNamespaces: ["sample-app"]
+      snapshotVolumes: true
+  weekly-cluster:
+    disabled: false
+    schedule: "0 21 * * 0"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 2160h
+      includedNamespaces: ["*"]
+      excludedNamespaces: ["kube-system", "velero"]
+      snapshotVolumes: true

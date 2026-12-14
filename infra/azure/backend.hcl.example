@@ -1,0 +1,7 @@
+# terraform init -backend-config=backend.hcl
+resource_group_name  = "rg-hcl-sk-tfstate"
+storage_account_name = "sthclsktfxxxxxx"   # output of infra/azure/bootstrap
+container_name       = "tfstate"
+key                  = "azure/aks/terraform.tfstate"
+use_azuread_auth     = true
+use_oidc             = true

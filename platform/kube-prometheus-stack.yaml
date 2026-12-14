@@ -1,0 +1,65 @@
+# Monitoring: Prometheus + Alertmanager + Grafana (same on EKS and AKS)
+
+# Managed control planes: these components are not scrapeable, disable to avoid false "down" alerts
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    # Pick up ServiceMonitors/PrometheusRules from every namespace (app chart, traefik, velero)
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    retention: 10d
+    resources:
+      requests:
+        cpu: 200m
+        memory: 1Gi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 20Gi
+
+alertmanager:
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+  # Add a receiver here (Slack, email, PagerDuty). Example:
+  # config:
+  #   route:
+  #     receiver: slack
+  #   receivers:
+  #     - name: slack
+  #       slack_configs:
+  #         - api_url_file: /etc/alertmanager/secrets/alertmanager-slack/url
+  #           channel: "#alerts"
+
+grafana:
+  admin:
+    existingSecret: grafana-admin   # created by platform workflow from GRAFANA_ADMIN_PASSWORD
+    userKey: admin-user
+    passwordKey: admin-password
+  persistence:
+    enabled: true
+    size: 5Gi
+  service:
+    type: ClusterIP   # access: kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
+  defaultDashboardsEnabled: true
+  sidecar:
+    dashboards:
+      enabled: true
+      searchNamespace: ALL

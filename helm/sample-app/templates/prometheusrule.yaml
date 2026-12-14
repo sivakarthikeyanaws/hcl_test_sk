@@ -1,0 +1,49 @@
+{{- if and .Values.monitoring.prometheusRule.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "sample-app.fullname" . }}
+  labels:
+    {{- include "sample-app.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: sample-app.rules
+      rules:
+        - alert: SampleAppHigh5xxRate
+          expr: |
+            sum(rate(http_server_requests_seconds_count{application="sample-app",status=~"5.."}[5m]))
+              /
+            clamp_min(sum(rate(http_server_requests_seconds_count{application="sample-app"}[5m])), 1e-9) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "sample-app 5xx rate above 5% for 5m"
+        - alert: SampleAppHighLatencyP95
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_server_requests_seconds_bucket{application="sample-app"}[5m]))) > 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "sample-app p95 latency above 1s for 10m"
+        - alert: SampleAppPodRestarting
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace="{{ .Release.Namespace }}",container="app"}[15m]) > 3
+          labels:
+            severity: warning
+          annotations:
+            summary: "sample-app pod {{`{{ $labels.pod }}`}} restarted more than 3 times in 15m"
+        - alert: SampleAppDown
+          expr: |
+            sum(up{job=~".*sample-app.*",namespace="{{ .Release.Namespace }}"}) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No sample-app targets are up"
+{{- end }}

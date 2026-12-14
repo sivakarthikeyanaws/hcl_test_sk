@@ -1,0 +1,27 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: sample-app
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+app:
+  cloud: ${APP_CLOUD:local}
+  version: ${APP_VERSION:dev}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true      # /actuator/health/liveness and /readiness
+  metrics:
+    tags:
+      application: ${spring.application.name}
+      cloud: ${app.cloud}

@@ -1,0 +1,58 @@
+# Backup on EKS: Velero -> S3 (+ EBS snapshots). ${VARS} are filled by the platform workflow (envsubst).
+initContainers:
+  - name: velero-plugin-for-aws
+    image: velero/velero-plugin-for-aws:${VELERO_AWS_PLUGIN_VERSION}
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+configuration:
+  backupStorageLocation:
+    - name: default
+      provider: aws
+      bucket: ${VELERO_BUCKET}
+      config:
+        region: ${AWS_REGION}
+  volumeSnapshotLocation:
+    - name: default
+      provider: aws
+      config:
+        region: ${AWS_REGION}
+
+credentials:
+  useSecret: false   # IRSA, no static keys
+
+serviceAccount:
+  server:
+    create: true
+    name: velero-server
+    annotations:
+      eks.amazonaws.com/role-arn: ${VELERO_ROLE_ARN}
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: kube-prometheus-stack
+
+schedules:
+  # Daily 01:30 IST (20:00 UTC): app namespace incl. volume snapshots, keep 30 days
+  daily-apps:
+    disabled: false
+    schedule: "0 20 * * *"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 720h
+      includedNamespaces: ["sample-app"]
+      snapshotVolumes: true
+  # Weekly Sunday 02:30 IST: whole cluster (except kube-system), keep 90 days
+  weekly-cluster:
+    disabled: false
+    schedule: "0 21 * * 0"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 2160h
+      includedNamespaces: ["*"]
+      excludedNamespaces: ["kube-system", "velero"]
+      snapshotVolumes: true

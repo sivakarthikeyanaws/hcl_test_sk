@@ -1,0 +1,5 @@
+service:
+  annotations:
+    # Azure LB probes HTTP "/" by default; use TCP probes so the LB never marks Traefik unhealthy
+    service.beta.kubernetes.io/port_80_health-probe_protocol: Tcp
+    service.beta.kubernetes.io/port_443_health-probe_protocol: Tcp

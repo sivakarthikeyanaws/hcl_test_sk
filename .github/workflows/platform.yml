@@ -1,0 +1,155 @@
+# Platform add-ons on the cluster: ingress (Traefik), monitoring (kube-prometheus-stack),
+# backup (Velero), default StorageClass (EKS) and the Artifactory image-pull secret.
+# Run once after `infra` apply, and again whenever platform/*.yaml changes.
+name: platform
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        type: choice
+        options: [aws, azure]
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  APP_NAMESPACE: sample-app
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  # Optional override, e.g. v1.13.0. Empty = derived from the Velero chart's appVersion.
+  VELERO_PLUGIN_VERSION: ""
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false   # clean `terraform output -raw`
+
+      # ---------- cluster login + read Terraform outputs ----------
+      - name: AWS login (OIDC)
+        if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: EKS kubeconfig + outputs
+        if: inputs.cloud == 'aws'
+        working-directory: infra/aws
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=aws/eks/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="use_lockfile=true" > /dev/null
+          echo "CLUSTER=$(terraform output -raw cluster_name)"      >> "$GITHUB_ENV"
+          echo "VELERO_BUCKET=$(terraform output -raw velero_bucket)" >> "$GITHUB_ENV"
+          echo "VELERO_ROLE_ARN=$(terraform output -raw velero_role_arn)" >> "$GITHUB_ENV"
+          aws eks update-kubeconfig --name "$(terraform output -raw cluster_name)" --region "$AWS_REGION"
+
+      - name: Azure login (OIDC)
+        if: inputs.cloud == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: AKS kubeconfig + outputs
+        if: inputs.cloud == 'azure'
+        working-directory: infra/azure
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=rg-hcl-sk-tfstate" \
+            -backend-config="storage_account_name=${{ secrets.AZURE_TF_STATE_SA }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=azure/aks/terraform.tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true" > /dev/null
+          RG=$(terraform output -raw resource_group)
+          echo "AZ_RESOURCE_GROUP=$RG"                                            >> "$GITHUB_ENV"
+          echo "AZ_NODE_RESOURCE_GROUP=$(terraform output -raw node_resource_group)" >> "$GITHUB_ENV"
+          echo "VELERO_STORAGE_ACCOUNT=$(terraform output -raw velero_storage_account)" >> "$GITHUB_ENV"
+          echo "VELERO_CLIENT_ID=$(terraform output -raw velero_client_id)"       >> "$GITHUB_ENV"
+          az aks get-credentials -g "$RG" -n "$(terraform output -raw cluster_name)" --overwrite-existing
+
+      - name: Short cloud name
+        run: echo "K8S=$([ '${{ inputs.cloud }}' = 'aws' ] && echo eks || echo aks)" >> "$GITHUB_ENV"
+
+      # ---------- add-ons ----------
+      - name: Helm repos
+        run: |
+          helm repo add traefik https://traefik.github.io/charts
+          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+          helm repo add vmware-tanzu https://vmware-tanzu.github.io/helm-charts
+          helm repo update
+
+      - name: Default StorageClass (EKS)
+        if: inputs.cloud == 'aws'
+        run: |
+          kubectl apply -f platform/storageclass-eks.yaml
+          # Remove default flag from gp2 if present
+          kubectl annotate storageclass gp2 storageclass.kubernetes.io/is-default-class=false --overwrite || true
+
+      - name: Monitoring - kube-prometheus-stack
+        env:
+          GRAFANA_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: |
+          kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n monitoring create secret generic grafana-admin \
+            --from-literal=admin-user=admin \
+            --from-literal=admin-password="${GRAFANA_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD secret}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+            -n monitoring -f platform/kube-prometheus-stack.yaml --wait --timeout 15m
+
+      - name: Ingress - Traefik
+        run: |
+          helm upgrade --install traefik traefik/traefik -n traefik --create-namespace \
+            -f platform/traefik-common.yaml -f platform/traefik-${K8S}.yaml --wait --timeout 10m
+
+      - name: Backup - Velero
+        run: |
+          APP_VER=$(helm show chart vmware-tanzu/velero | awk '/^appVersion:/ {print $2}' | tr -d 'v"')
+          MINOR=$(echo "$APP_VER" | cut -d. -f2)
+          # Plugin compatibility: plugin v1.(N-4).x pairs with Velero v1.N.x (e.g. 1.13 <-> 1.17)
+          PLUGIN=${VELERO_PLUGIN_VERSION:-v1.$((MINOR-4)).0}
+          echo "Velero $APP_VER -> plugin $PLUGIN"
+          export VELERO_AWS_PLUGIN_VERSION=$PLUGIN VELERO_AZURE_PLUGIN_VERSION=$PLUGIN
+          envsubst < platform/velero-${K8S}.yaml > /tmp/velero-values.yaml
+          helm upgrade --install velero vmware-tanzu/velero -n velero --create-namespace \
+            -f /tmp/velero-values.yaml --wait --timeout 10m
+
+      - name: App namespace + Artifactory pull secret
+        run: |
+          kubectl create namespace "$APP_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$APP_NAMESPACE" create secret docker-registry artifactory-cred \
+            --docker-server="${{ secrets.ARTIFACTORY_HOST }}" \
+            --docker-username="${{ secrets.ARTIFACTORY_USER }}" \
+            --docker-password="${{ secrets.ARTIFACTORY_TOKEN }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Summary
+        run: |
+          {
+            echo "### Platform on ${{ inputs.cloud }}"
+            echo '```'
+            kubectl get pods -A -o wide | grep -E "monitoring|traefik|velero" || true
+            echo
+            kubectl -n traefik get svc traefik
+            echo
+            kubectl -n velero get schedules.velero.io 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

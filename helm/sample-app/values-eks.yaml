@@ -1,0 +1,4 @@
+cloud: aws-eks
+
+# Spread pods across AZs
+topologySpread: true

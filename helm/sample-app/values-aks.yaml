@@ -1,0 +1,4 @@
+cloud: azure-aks
+
+# Spread pods across availability zones
+topologySpread: true
